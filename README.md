@@ -24,6 +24,7 @@ app := hypercube.New(cfg, db, cache)
 
 ## Notes
 
+- `New(client)` returns `*rediscache.Cache`, which implements `cache.Cache`.
 - Implements the full `github.com/go-hypercube/go-hypercube/cache` interface: `Get`, `Set`, `Delete`, `Has`, `Increment`, `Expire`.
 - Misses map to `cache.ErrNotFound`; negative TTLs return `cache.ErrInvalidTTL`.
 - `Increment` uses Redis' native `INCRBY`, which creates the key at 0 if absent — matches the interface contract exactly, no emulation needed.
