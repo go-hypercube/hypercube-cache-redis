@@ -3,6 +3,7 @@ package rediscache
 import (
 	"context"
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/go-hypercube/go-hypercube/cache"
@@ -54,5 +55,29 @@ func (c *Cache) Expire(ctx context.Context, key string, ttl time.Duration) error
 	if ttl < 0 {
 		return cache.ErrInvalidTTL
 	}
-	return c.client.Expire(ctx, key, ttl).Err()
+	// Check existence and update the TTL atomically; PERSIST alone returns zero
+	// for both missing keys and keys that already have no expiry.
+	millis := int64(ttl / time.Millisecond)
+	if ttl%time.Millisecond > 0 {
+		millis++
+	}
+	n, err := expireScript.Run(ctx, c.client, []string{key}, strconv.FormatInt(millis, 10)).Int64()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return cache.ErrNotFound
+	}
+	return nil
 }
+
+// expireScript preserves the cache contract in a single backend operation.
+var expireScript = redis.NewScript(`
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+if ARGV[1] == '0' then
+    redis.call('PERSIST', KEYS[1])
+else
+    redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+return 1
+`)
