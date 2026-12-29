@@ -18,7 +18,8 @@ type Cache struct {
 
 var _ cache.Cache = (*Cache)(nil)
 
-// New wraps a Redis client. The caller owns the client's lifecycle.
+// New wraps a Redis client. The caller owns the client's lifecycle. Lock requires
+// ContextTimeoutEnabled and finite positive read/write timeouts on that client.
 func New(client *redis.Client) *Cache {
 	return &Cache{client: client}
 }
