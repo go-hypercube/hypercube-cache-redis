@@ -12,11 +12,12 @@ go get github.com/go-hypercube/hypercube-cache-redis
 
 ```go
 import (
+	"time"
 	"github.com/redis/go-redis/v9"
 	rediscache "github.com/go-hypercube/hypercube-cache-redis"
 )
 
-client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+client := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true, ReadTimeout: 3*time.Second, WriteTimeout: 3*time.Second})
 cache := rediscache.New(client)
 
 app := hypercube.New(cfg, db, cache)
@@ -79,3 +80,9 @@ transactional or idempotency safeguards. Queue delivery leases remain independen
 The physical prefix `hypercube:cache:lock:` is reserved for lock ownership;
 application value operations must not write physical keys under that prefix.
 Lock TTLs round upward to backend milliseconds.
+
+Lock operations require `ContextTimeoutEnabled: true` and finite positive read and
+write timeouts on the injected client; otherwise acquisition returns
+`ErrLockClientConfiguration`. This lets scheduler deadlines bound stalled socket
+replies. The driver validates these settings without changing options or creating
+another connection pool. The caller still owns the client.

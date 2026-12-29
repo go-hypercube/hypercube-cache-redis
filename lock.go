@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-hypercube/go-hypercube/cache"
@@ -16,10 +16,13 @@ import (
 // lockPrefix reserves ownership storage separately from ordinary logical keys.
 const lockPrefix = "hypercube:cache:lock:"
 
+// ErrLockClientConfiguration reports settings that cannot bound lock socket I/O.
+var ErrLockClientConfiguration = errors.New("redis cache: locks require ContextTimeoutEnabled and positive finite socket timeouts")
+
 // redisLock serializes ownership-checked operations for one acquisition.
 type redisLock struct {
-	// mu prevents renewal after confirmed release.
-	mu sync.Mutex
+	// gate serializes I/O while allowing waiters to cancel.
+	gate chan struct{}
 	// store wraps the caller-owned client.
 	store *Cache
 	// key is the physical lock key.
@@ -27,7 +30,7 @@ type redisLock struct {
 	// owner is unique for each acquisition.
 	owner string
 	// released records a confirmed release.
-	released bool
+	released atomic.Bool
 }
 
 // Lock attempts immediate expiring ownership without creating a client or goroutine.
@@ -41,7 +44,11 @@ func (c *Cache) Lock(ctx context.Context, key string, ttl time.Duration) (cache.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	l := &redisLock{store: c, key: lockPrefix + key, owner: rand.Text()}
+	options := c.client.Options()
+	if !options.ContextTimeoutEnabled || options.ReadTimeout <= 0 || options.WriteTimeout <= 0 {
+		return nil, ErrLockClientConfiguration
+	}
+	l := &redisLock{gate: make(chan struct{}, 1), store: c, key: lockPrefix + key, owner: rand.Text()}
 	err := c.client.Do(ctx, "SET", l.key, l.owner, "NX", "PX", lockMillis(ttl)).Err()
 	if errors.Is(err, redis.Nil) {
 		return nil, cache.ErrLockHeld
@@ -81,9 +88,14 @@ func (l *redisLock) Renew(ctx context.Context, ttl time.Duration) error {
 	if ttl < time.Millisecond {
 		return cache.ErrInvalidLockTTL
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.released {
+	if l.released.Load() {
+		return cache.ErrLockLost
+	}
+	if err := l.enter(ctx); err != nil {
+		return err
+	}
+	defer func() { <-l.gate }()
+	if l.released.Load() {
 		return cache.ErrLockLost
 	}
 	if err := ctx.Err(); err != nil {
@@ -101,9 +113,14 @@ func (l *redisLock) Renew(ctx context.Context, ttl time.Duration) error {
 
 // Release removes the same live owner and remembers only confirmed success.
 func (l *redisLock) Release(ctx context.Context) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.released {
+	if l.released.Load() {
+		return nil
+	}
+	if err := l.enter(ctx); err != nil {
+		return err
+	}
+	defer func() { <-l.gate }()
+	if l.released.Load() {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -116,6 +133,20 @@ func (l *redisLock) Release(ctx context.Context) error {
 	if n == 0 {
 		return cache.ErrLockLost
 	}
-	l.released = true
+	l.released.Store(true)
 	return nil
+}
+
+// enter obtains exclusive handle access without outwaiting caller cancellation.
+func (l *redisLock) enter(ctx context.Context) error {
+	select {
+	case l.gate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-l.gate
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
